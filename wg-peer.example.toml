@@ -1,0 +1,26 @@
+# Settings for wg-peer. Copy to /etc/wireguard/wg-peer.toml (or point -c / $WG_PEER_CONFIG at it) and edit.
+# Every key is required; there are no built-in defaults.
+
+# Where clients reach the hub: hostname or IP address (no port, no brackets), and the hub's ListenPort
+endpoint_host = "vpn.example.org"
+endpoint_port = 51820
+
+# The server conf is <wg_dir>/<interface>.conf; client confs go to <wg_dir>/clients/<name>.conf
+interface = "wg0"
+wg_dir = "/etc/wireguard"
+
+# New peers get the first free host address of this subnet (IPv4 or IPv6).
+# The hub's own Address and the AllowedIPs of all existing peers count as used.
+vpn_subnet = "10.8.0.0/24"
+
+# What a client routes through the tunnel. ["0.0.0.0/0", "::/0"] sends everything.
+client_allowed_ips = ["10.8.0.0/24"]
+
+# DNS servers written to the client conf, as IP addresses. [] writes no DNS line.
+client_dns = []
+
+# PersistentKeepalive in seconds on the client side, 0 to turn it off
+keepalive = 25
+
+# Generate a preshared key per peer, on top of the key pair
+use_psk = true
