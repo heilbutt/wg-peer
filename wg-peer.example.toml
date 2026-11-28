@@ -1,11 +1,12 @@
-# Settings for wg-peer. Copy to /etc/wireguard/wg-peer.toml, or point -c / $WG_PEER_CONFIG at it.
+# Settings for wg-peer. Copy to /etc/wireguard/wg-peer.toml, or point -c / $WG_PEER_CONFIG at it (sudo drops the variable, use -c).
 # Every key is required. There are no built-in defaults.
 
 # Server hostname or IP address (no port, no brackets), server ListenPort
 endpoint_host = "vpn.example.org"
 endpoint_port = 51820
 
-# Server conf is <wg_dir>/<interface>.conf, client confs are <wg_dir>/clients/<name>.conf
+# Server conf is <wg_dir>/<interface>.conf, client confs are <wg_dir>/wg-peer-clients/<name>.conf
+# This file and wg_dir must be owned by root and not writable by group or others.
 interface = "wg0"
 wg_dir = "/etc/wireguard"
 

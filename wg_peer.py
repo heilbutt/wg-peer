@@ -3,19 +3,21 @@
 
 Peers created with this script are wrapped in `# BEGIN MANAGED PEER <name>` / `# END MANAGED PEER <name>` markers in the server conf.
 Hand-made peers keep working and their addresses count as used. They only become listed/removable once you put the markers
-around them by hand (the name must be 1-32 chars of A-Z a-z 0-9 _ -).
+around them by hand (the name must be 1-32 chars of A-Z a-z 0-9 _ -): BEGIN directly above the [Peer] line, END below the
+last line of that section.
 
 All settings are read from a TOML file, in this priority:
   -c/--config <path>   (goes before the command: wg-peer -c my.toml list)
-  $WG_PEER_CONFIG
+  $WG_PEER_CONFIG      (sudo drops it by default, use -c there)
   /etc/wireguard/wg-peer.toml
 See wg-peer.example.toml.
 
 add, remove and sync must run as root and need wireguard-tools. List and show only need read access to the files.
+As root, the config file and wg_dir must be owned by root and not writable by anyone else.
 
 The server conf must not use `SaveConfig = true`, wg-quick would rewrite it without the markers.
 
-The last 10 versions of the server conf are kept next to it as <interface>.conf.bak.<timestamp>.
+The last {KEEP_BACKUPS} versions of the server conf are kept next to it as <interface>.conf.bak.<timestamp>.
 
 Needs:
   python >= 3.11
@@ -43,10 +45,12 @@ from typing import NoReturn
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+IPInterface = ipaddress.IPv4Interface | ipaddress.IPv6Interface
 
 # All settings come from a TOML file, no built-in defaults
 DEFAULT_CONFIG = '/etc/wireguard/wg-peer.toml'
-CONFIG_ENV = 'WG_PEER_CONFIG'  # environment variable that overrides DEFAULT_CONFIG
+# environment variable that overrides DEFAULT_CONFIG
+CONFIG_ENV = 'WG_PEER_CONFIG'
 
 # key -> expected type(s); every key is required
 SCHEMA = {
@@ -66,11 +70,11 @@ SCHEMA = {
 NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}')
 # client name patterns in words for help and error messages
 NAME_RULE = '1-32 chars of A-Z a-z 0-9 _ -'
-# wg-quick accepts as interface names
-IFACE_RE = re.compile(r'[A-Za-z0-9_=+.-]{1,15}')  # what wg-quick accepts as an interface name
+# what wg-quick accepts as an interface name
+IFACE_RE = re.compile(r'[A-Za-z0-9_=+.-]{1,15}')
 # hostname
 HOSTNAME_RE = re.compile(r'[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?')
-# IPv6 without scope ids (those may contain anything, even newlines)
+# the characters of an IPv4/IPv6 address or network; keeps out IPv6 scope ids, which may contain anything, even newlines
 IP_CHARS_RE = re.compile(r'[0-9A-Fa-f:./]+')
 # public key: base64 of exactly 32 bytes
 PUBKEY_RE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')
@@ -78,7 +82,7 @@ PUBKEY_RE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')
 # Markers wrapping a managed peer in the server conf, each followed by " <name>"
 BEGIN_MARK = '# BEGIN MANAGED PEER'
 END_MARK = '# END MANAGED PEER'
-MARKER_RE = re.compile(rf'({re.escape(BEGIN_MARK)}|{re.escape(END_MARK)}) (\S+)[ \t]*')
+MARKER_RE = re.compile(rf'({re.escape(BEGIN_MARK)}|{re.escape(END_MARK)}) (\S+)[ \t\r]*')
 
 PRIVKEY_PLACEHOLDER = '<PASTE PRIVATE KEY OF THIS DEVICE>'
 
@@ -89,12 +93,14 @@ LOCK_FILE = '.wg-peer.lock'
 # backups: <interface>.conf + infix + timestamp
 BACKUP_INFIX = '.bak.'
 BACKUP_STAMP = '%Y%m%d-%H%M%S-%f'
+# what BACKUP_STAMP produces; only such files are pruned, never a backup somebody made by hand
+BACKUP_STAMP_RE = re.compile(r'\d{8}-\d{6}-\d{6}')
 KEEP_BACKUPS = 10
 
 # tools required by root commands
-REQUIRED_TOOLS = ('wg', 'wg-quick')  # needed by ROOT_COMMANDS
-# commands requiring root
-ROOT_COMMANDS = ('add', 'remove', 'sync')  # the commands that change things
+REQUIRED_TOOLS = ('wg', 'wg-quick')
+# commands requiring root: the ones that change things
+ROOT_COMMANDS = ('add', 'remove', 'sync')
 
 
 def die(msg: str) -> NoReturn:
@@ -127,21 +133,30 @@ def parse_addr(value: str) -> IPAddress:
     return ipaddress.ip_address(value)
 
 
+def refuse_unless_root_only(st: os.stat_result, what: str) -> None:
+    """Root does what the config says: push a conf to the interface, print files, chmod. So root only trusts what nobody else can write."""
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        die(f'{what} must be owned by root and not writable by group or others')
+
+
 def load_config(path: Path) -> dict:
+    as_root = os.geteuid() == 0
     try:
         with path.open('rb') as f:
+            if as_root:
+                refuse_unless_root_only(os.fstat(f.fileno()), f'config file {path}')
             cfg = tomllib.load(f)
     except FileNotFoundError:
         die(f'config file {path} not found (copy wg-peer.example.toml there and edit it)')
-    except tomllib.TOMLDecodeError as e:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         die(f'{path}: invalid TOML: {e}')
 
-    missing = sorted(SCHEMA.keys() - cfg.keys())
-    unknown = sorted(cfg.keys() - SCHEMA.keys())
-    if missing:
-        die(f'{path}: missing key(s): {", ".join(missing)}')
-    if unknown:
-        die(f'{path}: unknown key(s): {", ".join(unknown)}')
+    # report both: a mistyped key is missing under its real name and unknown under the typo
+    problems = [
+        f'{kind} key(s): {", ".join(sorted(keys))}' for kind, keys in (('missing', SCHEMA.keys() - cfg.keys()), ('unknown', cfg.keys() - SCHEMA.keys())) if keys
+    ]
+    if problems:
+        die(f'{path}: {"; ".join(problems)}')
     for key, typ in SCHEMA.items():
         val = cfg[key]
         if not isinstance(val, typ) or (typ is int and isinstance(val, bool)):
@@ -171,6 +186,11 @@ def load_config(path: Path) -> dict:
     except ValueError:
         if not HOSTNAME_RE.fullmatch(cfg['endpoint_host']):
             die(f"{path}: 'endpoint_host' must be a hostname or an IP address (no port, no brackets)")
+    if as_root:
+        try:
+            refuse_unless_root_only(Path(cfg['wg_dir']).stat(), f'{path}: wg_dir {cfg["wg_dir"]}')
+        except FileNotFoundError:
+            die(f'{path}: wg_dir {cfg["wg_dir"]} does not exist')
     return cfg
 
 
@@ -188,18 +208,28 @@ class Block:
         return next((v for _, k, v in settings(self.body) if k == key), None)
 
 
+def conf_lines(text: str) -> list[str]:
+    """Split like wg does, at newlines only. str.splitlines() also splits at U+2028 and the like, which would turn part of a comment into a line."""
+    return text.split('\n')
+
+
+def content(line: str) -> str:
+    """What wg sees of a line: no comment, no surrounding whitespace."""
+    return line.split('#', 1)[0].strip()
+
+
 def settings(text: str) -> Iterator[tuple[int, str, str]]:
     """Yield (line number, lower-cased key, value) of each `Key = value` line. Like wg, ignores key case and inline comments."""
-    for no, line in enumerate(text.splitlines(), 1):
-        key, sep, value = line.split('#', 1)[0].partition('=')
+    for no, line in enumerate(conf_lines(text), 1):
+        key, sep, value = content(line).partition('=')
         if sep:
             yield no, key.strip().lower(), value.strip()
 
 
 def managed_blocks(text: str) -> dict[str, Block]:
-    """Managed peers by name. Dies on markers that are malformed, unbalanced or duplicated rather than guess what they enclose."""
+    """Managed peers by name. Dies on markers that are malformed, unbalanced, duplicated or misplaced rather than guess what they enclose."""
     blocks: dict[str, Block] = {}
-    lines = text.splitlines()
+    lines = conf_lines(text)
     current: tuple[str, int] | None = None  # name and line index of the block we are inside
     for i, line in enumerate(lines):
         if not line.startswith((BEGIN_MARK, END_MARK)):
@@ -217,10 +247,23 @@ def managed_blocks(text: str) -> dict[str, Block]:
         else:
             if not current or current[0] != name:
                 die(f"server conf line {i + 1}: '{END_MARK} {name}' without a matching BEGIN marker")
-            blocks[name] = Block(name, current[1], i, '\n'.join(lines[current[1] + 1 : i]))
+            body = lines[current[1] + 1 : i]
+            seen = [c for c in map(content, body) if c]
+            # Removing the block must remove one whole section: no header left behind, no second peer taken along
+            if not seen or seen[0].lower() != '[peer]' or any(c.startswith('[') for c in seen[1:]):
+                die(f"server conf line {current[1] + 1}: the markers of peer '{name}' must enclose exactly one section, beginning with [Peer]")
+            blocks[name] = Block(name, current[1], i, '\n'.join(body))
             current = None
     if current:
         die(f"server conf line {current[1] + 1}: peer '{current[0]}' has no END marker")
+    # For wg a section runs to the next [header]. A setting below the END marker would outlive its peer and join the section above.
+    for block in blocks.values():
+        for i in range(block.end + 1, len(lines)):
+            seen_line = content(lines[i])
+            if seen_line.startswith('['):
+                break
+            if seen_line:
+                die(f"server conf line {i + 1}: this setting still belongs to peer '{block.name}' but is below its END marker; move it above")
     return blocks
 
 
@@ -229,7 +272,7 @@ def append_block(text: str, block: str) -> str:
 
 
 def remove_block(text: str, block: Block) -> str:
-    lines = text.splitlines()
+    lines = conf_lines(text)
     start = block.start
     while start > 0 and not lines[start - 1].strip():  # also drop the blank line(s) separating it from what precedes
         start -= 1
@@ -237,29 +280,40 @@ def remove_block(text: str, block: Block) -> str:
     return '\n'.join(lines).rstrip('\n') + '\n'
 
 
-def used_networks(text: str) -> list[IPNetwork]:
-    """Everything the conf already claims: the hub's own Address(es) and the AllowedIPs of all peers, managed or not."""
-    nets = []
+def conf_addresses(text: str) -> Iterator[tuple[str, IPInterface]]:
+    """Yield (key, address) for every item of the hub's Address line(s) and of the AllowedIPs of all peers, managed or not."""
     for no, key, value in settings(text):
         if key not in ('address', 'allowedips'):
             continue
         for item in filter(None, (i.strip() for i in value.split(','))):
             try:
-                iface = ipaddress.ip_interface(item)
+                yield key, ipaddress.ip_interface(item)
             except ValueError:
                 die(f'server conf line {no}: cannot parse address {item!r}')
-            # the hub's Address claims a single host, a peer's AllowedIPs the whole network
-            nets.append(ipaddress.ip_network(iface.ip) if key == 'address' else iface.network)
-    return nets
+
+
+def used_networks(text: str) -> list[IPNetwork]:
+    """Everything the conf already claims: the hub's Address claims a single host, a peer's AllowedIPs the whole network."""
+    return [ipaddress.ip_network(iface.ip) if key == 'address' else iface.network for key, iface in conf_addresses(text)]
 
 
 def next_free_ip(text: str, subnet: IPNetwork) -> IPAddress:
     # A network covering the whole subnet is a routing statement, not an allocation inside it
     used = [n for n in used_networks(text) if n.prefixlen > subnet.prefixlen and n.network_address in subnet]
-    for ip in subnet.hosts():
-        if not any(ip in n for n in used):
-            return ip
-    die(f'no free address left in {subnet}')
+    # The same addresses as subnet.hosts(), as offsets into the subnet rather than walked one by one: IPv6 has far too many for that
+    base = int(subnet.network_address)
+    free, last = 0, subnet.num_addresses - 1
+    if subnet.num_addresses > 2:
+        free = 1  # not the network address
+        if subnet.version == 4:
+            last -= 1  # nor the broadcast address
+    # Networks are nested or disjoint, so going through them in order, each one that holds the candidate pushes it past its end
+    for start, end in sorted((int(n.network_address) - base, int(n.broadcast_address) - base) for n in used):
+        if start <= free <= end:
+            free = end + 1
+    if free > last:
+        die(f'no free address left in {subnet}')
+    return subnet[free]
 
 
 def render_server_block(name: str, pubkey: str, psk: str | None, ip: IPAddress) -> str:
@@ -290,17 +344,24 @@ def render_client_conf(cfg: dict, name: str, privkey: str | None, ip: IPAddress,
 def write_private(path: Path, content: str) -> None:
     """Create a new 0600 file. Refuses an existing file or symlink, whose mode and target we would not control."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w') as f:
-        f.write(content)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            f.write(content)
+    except BaseException:
+        path.unlink(missing_ok=True)  # ours, we just created it: don't leave half a file in the way of the next run
+        raise
 
 
 def print_qr(conf_text: str) -> None:
     if not sys.stdout.isatty():  # keep `wg-peer show x > x.conf` a usable conf file
         return
-    if shutil.which('qrencode'):
-        print(run('qrencode', '-t', 'ansiutf8', stdin=conf_text))
-    else:
+    if not shutil.which('qrencode'):
         print("(install 'qrencode' to get a QR code for the mobile app)", file=sys.stderr)
+        return
+    try:
+        print(run('qrencode', '-t', 'ansiutf8', stdin=conf_text))
+    except (subprocess.CalledProcessError, OSError) as e:  # a convenience: its failure must not fail a command that did its job
+        print(f'(no QR code: {cmd_error(e) if isinstance(e, subprocess.CalledProcessError) else e})', file=sys.stderr)
 
 
 def age(seconds: int) -> str:
@@ -326,9 +387,15 @@ class WG:
         for tool in REQUIRED_TOOLS:
             if not shutil.which(tool):
                 die(f"'{tool}' not found (install wireguard-tools)")
-        fd = os.open(self.dir / LOCK_FILE, os.O_WRONLY | os.O_CREAT, 0o600)
+        if not self.dir.is_dir():
+            die(f'wg_dir {self.dir} does not exist')
+        fd = os.open(self.dir / LOCK_FILE, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print('waiting for another wg-peer run to finish ...', file=sys.stderr)
+                fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
     def read_conf(self) -> str:
@@ -336,6 +403,8 @@ class WG:
             return self.conf.read_text()
         except FileNotFoundError:
             die(f'server conf {self.conf} not found')
+        except UnicodeDecodeError as e:
+            die(f'server conf {self.conf} is not valid UTF-8: {e}')
 
     def read_conf_for_edit(self) -> str:
         text = self.read_conf()
@@ -344,7 +413,7 @@ class WG:
         return text
 
     def write_conf(self, old: str, new: str) -> None:
-        """Atomically replace the server conf, keeping its previous content as a backup."""
+        """Atomically replace the server conf, keeping its previous content as a backup. If this raises, the conf is unchanged."""
         stamp = datetime.now().strftime(BACKUP_STAMP)
         write_private(self.conf.with_name(f'{self.conf.name}{BACKUP_INFIX}{stamp}'), old)
         fd, tmp = tempfile.mkstemp(dir=self.dir, prefix='.wg-peer.')  # created 0600
@@ -358,29 +427,36 @@ class WG:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp)
             raise
-        # every backup holds the hub's private key, so don't let them pile up
-        for stale in sorted(self.dir.glob(f'{self.conf.name}{BACKUP_INFIX}*'))[:-KEEP_BACKUPS]:
-            stale.unlink()
+
+    def prune_backups(self) -> None:
+        """Every backup holds the hub's private key, so don't let them pile up. The conf is written by now: a failure here only warns."""
+        prefix = f'{self.conf.name}{BACKUP_INFIX}'
+        ours = sorted(p for p in self.dir.glob(f'{prefix}*') if BACKUP_STAMP_RE.fullmatch(p.name.removeprefix(prefix)))
+        for stale in ours[:-KEEP_BACKUPS]:
+            try:
+                stale.unlink()
+            except OSError as e:
+                print(f'warning: could not delete old backup: {e}', file=sys.stderr)
 
     def client_path(self, name: str) -> Path:
         return self.clients / f'{name}.conf'
 
     def apply(self) -> bool:
         """Make the running interface match the server conf. Returns False if the interface is down."""
-        if self.iface not in run('wg', 'show', 'interfaces').split():
-            print(f"note: {self.iface} is not up; changes apply on next 'wg-quick up {self.iface}'", file=sys.stderr)
-            return False
         try:
+            if self.iface not in run('wg', 'show', 'interfaces').split():
+                print(f"note: {self.iface} is not up; changes apply on next 'wg-quick up {self.iface}'", file=sys.stderr)
+                return False
             # the path, not the interface name: wg-quick would look that up in /etc/wireguard, whatever wg_dir is
             stripped = run('wg-quick', 'strip', str(self.conf))
             with tempfile.NamedTemporaryFile('w', dir=self.dir, prefix='.wg-strip.') as f:  # created 0600
                 f.write(stripped + '\n')
                 f.flush()
                 run('wg', 'syncconf', self.iface, f.name)
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, OSError) as e:
             die(
                 f'{self.conf} is written but was NOT applied, the running interface {self.iface} is unchanged.\n'
-                f'  {cmd_error(e)}\n'
+                f'  {cmd_error(e) if isinstance(e, subprocess.CalledProcessError) else e}\n'
                 "  Fix the cause, then run 'wg-peer sync'."
             )
         print(f'applied to running interface {self.iface}')
@@ -430,6 +506,8 @@ class WG:
 
             # Client conf first: a peer in the server conf whose private key was never stored would be useless
             client_text = render_client_conf(self.cfg, name, priv, ip, server_pub, psk)
+            if self.clients.is_symlink():  # chmod would follow it
+                die(f'{self.clients} is a symlink, it must be a real directory')
             self.clients.mkdir(mode=0o700, exist_ok=True)
             os.chmod(self.clients, 0o700)
             write_private(path, client_text)
@@ -438,14 +516,20 @@ class WG:
             except BaseException:
                 path.unlink(missing_ok=True)
                 raise
+            # From here on the peer exists. Nothing below may take its client conf away again.
+            self.prune_backups()
             print(f"added peer '{name}' with {ip}\nclient conf: {path}")
+            if not any(ip in iface.network for key, iface in conf_addresses(text) if key == 'address'):
+                # wg-quick up adds a route per peer, wg syncconf does not: only the hub's own Address range is routed already
+                print(f"note: {ip} is outside the hub's Address range, it has no route until the next 'wg-quick down/up {self.iface}'", file=sys.stderr)
             self.apply()
 
         if priv:
             print_qr(client_text)
-        else:
+            return
+        if sys.stdout.isatty():  # like the QR code, not into a log: the conf holds the preshared key
             print('\n' + client_text)
-            print('Copy this to the device and replace the PrivateKey placeholder with its own key.')
+        print(f'Copy {path} to the device and replace the PrivateKey placeholder with its own key.')
 
     def show(self, name: str) -> None:
         path = self.client_path(name)
@@ -467,8 +551,13 @@ class WG:
                 die(f"peer '{name}' not found (only marker-managed peers can be removed)")
             pub = block.setting('publickey')
             self.write_conf(text, remove_block(text, block))
-            self.client_path(name).unlink(missing_ok=True)
-            if self.apply() and pub in run('wg', 'show', self.iface, 'peers').split():
+            # The conf is written: whatever fails below must not keep the removal from being applied
+            self.prune_backups()
+            try:
+                self.client_path(name).unlink(missing_ok=True)
+            except OSError as e:
+                print(f'warning: could not delete the client conf: {e}', file=sys.stderr)
+            if self.apply() and pub in (self.handshakes() or {}):
                 die(f"peer '{name}' is gone from {self.conf} but its key is still active on {self.iface}: is it in another [Peer] section?")
             print(f"removed peer '{name}'")
 
@@ -495,17 +584,22 @@ class WG:
         widths = [max(len(row[col]) for row in rows) for col in (0, 1)]
         for name, ips, seen in rows:
             print(f'{name:<{widths[0]}}  {ips:<{widths[1]}}  {seen}')
+        # e.g. a removed peer whose removal was written but never applied: no conf line is left to show it
+        stray = sorted((handshakes or {}).keys() - {v for _, k, v in settings(text) if k == 'publickey'})
+        if stray:
+            print(f"warning: active on {self.iface} but not in {self.conf} (run 'wg-peer sync' to drop): {', '.join(stray)}", file=sys.stderr)
 
 
 def main() -> None:
-    summary, _, details = (__doc__ or '').partition('\n\n')
+    # the docstring is the help text; it names settings as {PLACEHOLDERS}, so a literal brace in it must be doubled
+    summary, _, details = (__doc__ or '').format(KEEP_BACKUPS=KEEP_BACKUPS).partition('\n\n')
     p = argparse.ArgumentParser(prog='wg-peer', description=summary, epilog=details, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument(
         '-c',
         '--config',
         type=Path,
         metavar='FILE',
-        default=Path(os.environ.get(CONFIG_ENV, DEFAULT_CONFIG)),
+        default=Path(os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG),  # an empty variable counts as unset
         help=f'TOML config file (default: ${CONFIG_ENV} or {DEFAULT_CONFIG})',
     )
     sub = p.add_subparsers(dest='cmd', required=True, metavar='COMMAND')
