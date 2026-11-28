@@ -46,6 +46,7 @@ IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 # All settings come from a TOML file, no built-in defaults
 DEFAULT_CONFIG = '/etc/wireguard/wg-peer.toml'
+CONFIG_ENV = 'WG_PEER_CONFIG'  # environment variable that overrides DEFAULT_CONFIG
 
 # key -> expected type(s); every key is required
 SCHEMA = {
@@ -60,20 +61,40 @@ SCHEMA = {
     'use_psk': bool,
 }
 
-# All of these are used with fullmatch()
+# All patterns are used with fullmatch()
+# client names
 NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}')
+# client name patterns in words for help and error messages
+NAME_RULE = '1-32 chars of A-Z a-z 0-9 _ -'
+# wg-quick accepts as interface names
 IFACE_RE = re.compile(r'[A-Za-z0-9_=+.-]{1,15}')  # what wg-quick accepts as an interface name
+# hostname
 HOSTNAME_RE = re.compile(r'[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?')
-IP_CHARS_RE = re.compile(r'[0-9A-Fa-f:./]+')  # no IPv6 scope ids: those may contain anything, even newlines
-PUBKEY_RE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')  # base64 of exactly 32 bytes
+# IPv6 without scope ids (those may contain anything, even newlines)
+IP_CHARS_RE = re.compile(r'[0-9A-Fa-f:./]+')
+# public key: base64 of exactly 32 bytes
+PUBKEY_RE = re.compile(r'[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=')
 
-# Markers wrapping a managed peer in the server conf; each is followed by " <name>"
+# Markers wrapping a managed peer in the server conf, each followed by " <name>"
 BEGIN_MARK = '# BEGIN MANAGED PEER'
 END_MARK = '# END MANAGED PEER'
 MARKER_RE = re.compile(rf'({re.escape(BEGIN_MARK)}|{re.escape(END_MARK)}) (\S+)[ \t]*')
 
 PRIVKEY_PLACEHOLDER = '<PASTE PRIVATE KEY OF THIS DEVICE>'
+
+# Files inside wg_dir, next to the server conf <interface>.conf
+# clients directory: one <name>.conf per peer
+CLIENTS_DIR = 'wg-peer-clients'
+LOCK_FILE = '.wg-peer.lock'
+# backups: <interface>.conf + infix + timestamp
+BACKUP_INFIX = '.bak.'
+BACKUP_STAMP = '%Y%m%d-%H%M%S-%f'
 KEEP_BACKUPS = 10
+
+# tools required by root commands
+REQUIRED_TOOLS = ('wg', 'wg-quick')  # needed by ROOT_COMMANDS
+# commands requiring root
+ROOT_COMMANDS = ('add', 'remove', 'sync')  # the commands that change things
 
 
 def die(msg: str) -> NoReturn:
@@ -295,17 +316,17 @@ class WG:
         self.dir = Path(cfg['wg_dir'])
         self.iface = cfg['interface']
         self.conf = self.dir / f'{self.iface}.conf'
-        self.clients = self.dir / 'clients'
+        self.clients = self.dir / CLIENTS_DIR
         self.subnet = ipaddress.ip_network(cfg['vpn_subnet'])
 
     # ---------- helpers ----------
     @contextlib.contextmanager
     def locked(self) -> Generator[None, None, None]:
         """For the commands that change things: check the tools, and keep parallel runs from picking the same IP or losing each other's edit."""
-        for tool in ('wg', 'wg-quick'):
+        for tool in REQUIRED_TOOLS:
             if not shutil.which(tool):
                 die(f"'{tool}' not found (install wireguard-tools)")
-        fd = os.open(self.dir / '.wg-peer.lock', os.O_WRONLY | os.O_CREAT, 0o600)
+        fd = os.open(self.dir / LOCK_FILE, os.O_WRONLY | os.O_CREAT, 0o600)
         with os.fdopen(fd, 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
@@ -324,8 +345,8 @@ class WG:
 
     def write_conf(self, old: str, new: str) -> None:
         """Atomically replace the server conf, keeping its previous content as a backup."""
-        stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
-        write_private(self.conf.with_name(f'{self.conf.name}.bak.{stamp}'), old)
+        stamp = datetime.now().strftime(BACKUP_STAMP)
+        write_private(self.conf.with_name(f'{self.conf.name}{BACKUP_INFIX}{stamp}'), old)
         fd, tmp = tempfile.mkstemp(dir=self.dir, prefix='.wg-peer.')  # created 0600
         try:
             with os.fdopen(fd, 'w') as f:
@@ -338,7 +359,7 @@ class WG:
                 os.unlink(tmp)
             raise
         # every backup holds the hub's private key, so don't let them pile up
-        for stale in sorted(self.dir.glob(f'{self.conf.name}.bak.*'))[:-KEEP_BACKUPS]:
+        for stale in sorted(self.dir.glob(f'{self.conf.name}{BACKUP_INFIX}*'))[:-KEEP_BACKUPS]:
             stale.unlink()
 
     def client_path(self, name: str) -> Path:
@@ -484,11 +505,11 @@ def main() -> None:
         '--config',
         type=Path,
         metavar='FILE',
-        default=Path(os.environ.get('WG_PEER_CONFIG', DEFAULT_CONFIG)),
-        help=f'TOML config file (default: $WG_PEER_CONFIG or {DEFAULT_CONFIG})',
+        default=Path(os.environ.get(CONFIG_ENV, DEFAULT_CONFIG)),
+        help=f'TOML config file (default: ${CONFIG_ENV} or {DEFAULT_CONFIG})',
     )
     sub = p.add_subparsers(dest='cmd', required=True, metavar='COMMAND')
-    name_help = 'peer name: 1-32 chars of A-Z a-z 0-9 _ -'
+    name_help = f'peer name: {NAME_RULE}'
     a = sub.add_parser('add', help='create a peer at the next free IP, print its QR code')
     a.add_argument('name', help=name_help)
     a.add_argument(
@@ -503,8 +524,8 @@ def main() -> None:
     args = p.parse_args()
 
     if getattr(args, 'name', None) is not None and not NAME_RE.fullmatch(args.name):
-        die('name must be 1-32 chars of A-Z a-z 0-9 _ -')
-    if args.cmd in ('add', 'remove', 'sync') and os.geteuid() != 0:
+        die(f'name must be {NAME_RULE}')
+    if args.cmd in ROOT_COMMANDS and os.geteuid() != 0:
         die(f"'{args.cmd}' must run as root")
 
     try:
