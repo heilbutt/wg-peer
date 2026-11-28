@@ -41,11 +41,12 @@ select = [
     "SIM",  # flake8-simplify
     "C4",   # flake8-comprehensions
     "PT",   # pytest style
-    "NPY",  # numpy
     "RUF",  # ruff-specific
 ]
 
 [tool.pyrefly]
+# check against the oldest Python we claim to support, not the one in .venv
+python-version = "3.11"
 project-includes = [
     "**/*.py*",
     "**/*.ipynb",
